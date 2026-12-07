@@ -1,7 +1,7 @@
 import requests
 import json
 from urllib.parse import urlencode
-from .errors import MissingCredentialsError
+from .errors import MissingCredentialsError, CaptchaRequiredError, SessionExpiredError
 from .utils import parse_attendance_html, extract_payload_values, parse_attendance_status_html, parse_fees_data, parse_result_data, extract_payload_values_for_results, parse_previous_exam_details, parse_user_info
 from .private_api import CharusatPrivateAPI
 
@@ -24,15 +24,24 @@ class CharusatScraper:
         get_result_data: Retrieve and return result data. (pending...)
     '''
 
-    def __init__(self, username, password):
-        self.BASE_URL = "https://charusat.edu.in:912"
+    def __init__(self, username, password, captcha_code=None, captcha_handler=None, auto_login=True):
+        self.BASE_URL = "https://support.charusat.edu.in"
+        self.APP_PATH = "/egov"
         self.username = username
         self.password = password
         self.check_credentials()
         self.session = requests.Session()
         self.setup()
-        self.setup_login_cookie_values()
         self.privateAPI = CharusatPrivateAPI
+        if auto_login:
+            if captcha_code:
+                self.login_with_captcha(captcha_code)
+            elif callable(captcha_handler):
+                img_bytes = self.fetch_captcha_image()
+                user_code = captcha_handler(img_bytes)
+                self.login_with_captcha(user_code)
+            else:
+                self.setup_login_cookie_values()
 
     def check_credentials(self):
         '''
@@ -57,22 +66,16 @@ class CharusatScraper:
         This method is called once during the initialization of the
         CharusatScraper class.
         '''
-        self.login_payload_values = self.get_payload_values("/eGovernance/")
+        self.login_payload_values = self.get_payload_values(f"{self.APP_PATH}/")
         self.HEADERS = {
-            "authority": "charusat.edu.in:912",
+            "authority": "support.charusat.edu.in",
             "accept": "*/*",
             "accept-language": "en",
             "cache-control": "no-cache",
             "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "origin": "https://charusat.edu.in:912",
-            "referer": "https://charusat.edu.in:912/eGovernance/",
-            "sec-ch-ua": '"Google Chrome";v="117", "Not;A=Brand";v="8", "Chromium";v="117"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "same-origin",
-            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36",
+            "origin": self.BASE_URL,
+            "referer": f"{self.BASE_URL}{self.APP_PATH}/",
+            "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "x-microsoftajax": "Delta=true",
         }
         self.session.headers.update(self.HEADERS)
@@ -82,14 +85,70 @@ class CharusatScraper:
         result = extract_payload_values(html_data)
         return result
 
+    def fetch_captcha_image(self):
+        '''
+        Fetch the login CAPTCHA image bytes from Captcha.ashx and bind ASP.NET_SessionId.
+        Display these bytes to the user for human verification.
+        '''
+        self.login_payload_values = self.get_payload_values(f"{self.APP_PATH}/")
+        res = self.session.get(f"{self.BASE_URL}{self.APP_PATH}/Captcha.ashx")
+        res.raise_for_status()
+        return res.content
+
+    def verify_authenticated_session(self):
+        '''
+        Verify session validity by checking frmAppSelection.aspx for dashboard markers
+        rather than relying on cookie presence alone.
+        '''
+        res = self.session.get(f"{self.BASE_URL}{self.APP_PATH}/frmAppSelection.aspx")
+        html = res.text
+        if "txtUserName" in html or "txtCaptchaInput" in html or "Captcha.ashx" in html:
+            return False
+        return any(marker in html for marker in ("grdGrossAtt", "gvfees", "gvTimetable_stu", "frmAppSelection"))
+
+    def login_with_captcha(self, captcha_code):
+        '''
+        Submit credentials and user-entered CAPTCHA code to complete authentication.
+        '''
+        if not captcha_code or not str(captcha_code).strip():
+            raise CaptchaRequiredError("A non-empty CAPTCHA code entered by the user is required.")
+
+        form_data = {
+            "ScriptManager1": "up1|btnLogin",
+            "__EVENTTARGET": "btnLogin",
+            "__EVENTARGUMENT": "",
+            "__VIEWSTATE": self.login_payload_values.get("__VIEWSTATE", ""),
+            "__VIEWSTATEGENERATOR": self.login_payload_values.get("__VIEWSTATEGENERATOR", ""),
+            "txtUserName": self.username,
+            "txtPassword": str(self.password),
+            "txtCaptchaInput": str(captcha_code).strip(),
+            "__ASYNCPOST": "true",
+        }
+        if self.login_payload_values.get("__EVENTVALIDATION"):
+            form_data["__EVENTVALIDATION"] = self.login_payload_values["__EVENTVALIDATION"]
+
+        response = self.session.post(
+            f"{self.BASE_URL}{self.APP_PATH}/",
+            headers=self.HEADERS,
+            data=urlencode(form_data),
+        )
+        if not self.verify_authenticated_session():
+            raise ValueError("Authentication failed. Please check credentials or CAPTCHA code.")
+
+        return {cookie.name: cookie.value for cookie in self.session.cookies}
+
     def extract_cookies(self):
         '''
-        Extract and return cookies from the HTTP response after login.
-
-        After successful login, the method expects two important cookies:
-            - ASP.NET_SessionId: Used for session management.
-            - .EGovWebApp: Contains session information for subsequent requests.
+        Legacy login path: raises CaptchaRequiredError when the portal requires CAPTCHA.
         '''
+        login_html = self.session.get(f"{self.BASE_URL}{self.APP_PATH}/").text
+        if "txtCaptchaInput" in login_html or "Captcha.ashx" in login_html:
+            captcha_bytes = self.fetch_captcha_image()
+            raise CaptchaRequiredError(
+                "CHARUSAT portal now requires human CAPTCHA verification. Pass captcha_code, captcha_handler, or use auto_login=False + fetch_captcha_image()/login_with_captcha().",
+                captcha_bytes=captcha_bytes,
+            )
+
         form_data = {
             "ScriptManager1": "up1|btnLogin",
             "__EVENTTARGET": "btnLogin",
@@ -117,7 +176,7 @@ class CharusatScraper:
         encoded_data = urlencode(form_data)
 
         response = self.session.post(
-            "{}/eGovernance/Home.aspx".format(self.BASE_URL),
+            f"{self.BASE_URL}{self.APP_PATH}/Home.aspx",
             headers=self.HEADERS,
             data=encoded_data,
         )
