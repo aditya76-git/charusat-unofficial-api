@@ -488,6 +488,10 @@ A Big **Thanks** to those who helped make our project better.
 
 - GitHub: [@coderGtm](https://github.com/coderGtm)
 
+**Gautam Mehta**
+
+- GitHub: [@Meetnakrani007](https://github.com/Meetnakrani007)
+
 ## 💻Authors
 
 - Copyright © 2023 - [aditya76-git](https://github.com/aditya76-git) / [charusat-unofficial-api](https://github.com/aditya76-git/charusat-unofficial-api)
