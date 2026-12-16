@@ -488,7 +488,7 @@ A Big **Thanks** to those who helped make our project better.
 
 - GitHub: [@coderGtm](https://github.com/coderGtm)
 
-**Gautam Mehta**
+**Meet nakrani**
 
 - GitHub: [@Meetnakrani007](https://github.com/Meetnakrani007)
 
